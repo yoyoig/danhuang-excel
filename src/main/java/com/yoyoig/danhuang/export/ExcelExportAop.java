@@ -49,201 +49,277 @@ import java.util.stream.Collectors;
 @Slf4j
 public class ExcelExportAop {
 
+    private static final String DATE_FORMAT_DEFAULT = "yyyy-MM-dd hh:mm:ss";
+
     @Resource
     private IDictService dictService;
 
     @Around("@annotation(excelExport)")
     public Object excelExport(ProceedingJoinPoint joinPoint, ExcelExport excelExport) throws Throwable {
-        HttpServletResponse response = null;
-        ExportParam exportParam = null;
-        // 需要改造兼容多种Page类
-        Page<?> pageRequest = null;
-        Object[] args = joinPoint.getArgs();
+        ExportContext context = resolveArgs(joinPoint.getArgs());
 
+        if (context.response == null || context.exportParam == null) {
+            return joinPoint.proceed(joinPoint.getArgs());
+        }
+
+        String requestType = context.exportParam.getRequestType();
+
+        if (ExportParam.REQUEST_TYPE_COLUMN.equals(requestType)) {
+            handleColumnRequest(context.response, excelExport.value());
+            return null;
+        }
+
+        if (ExportParam.REQUEST_TYPE_EXPORT.equals(requestType)) {
+            handleExportRequest(joinPoint, context, excelExport);
+            return null;
+        }
+
+        return joinPoint.proceed(joinPoint.getArgs());
+    }
+
+    /**
+     * 解析方法参数
+     */
+    private ExportContext resolveArgs(Object[] args) {
+        ExportContext context = new ExportContext();
         for (Object arg : args) {
             if (arg instanceof HttpServletResponse) {
-                response = (HttpServletResponse) arg;
-            }
-            if (arg instanceof ExportParam) {
-                exportParam = (ExportParam) arg;
-            }
-            if (arg instanceof Page) {
-                pageRequest = (Page<?>) arg;
+                context.response = (HttpServletResponse) arg;
+            } else if (arg instanceof ExportParam) {
+                context.exportParam = (ExportParam) arg;
+            } else if (arg instanceof Page) {
+                context.pageRequest = (Page<?>) arg;
             }
         }
-        if (response == null || exportParam == null) {
-            return joinPoint.proceed(args);
+        return context;
+    }
+
+    /**
+     * 处理字段查询请求
+     */
+    private void handleColumnRequest(HttpServletResponse response, Class<?> clazz) {
+        List<ExportField> exportFields = getExportField(clazz);
+        writeJson(response, exportFields);
+    }
+
+    /**
+     * 处理导出请求
+     */
+    private void handleExportRequest(ProceedingJoinPoint joinPoint, ExportContext context,
+                                      ExcelExport excelExport) throws Throwable {
+        if (context.pageRequest != null) {
+            context.pageRequest.setSize(excelExport.pageSize());
         }
-        
-        //===============================================================================
-        //  导出时查询选择导出字段
-        //===============================================================================
-        if (ExportParam.REQUEST_TYPE_COLUMN.equals(exportParam.getRequestType())) {
-            Class<?> value = excelExport.value();
-            List<ExportField> exportField = this.getExportField(value);
-            // TODO 需要改造，兼容多种情况
-            this.write(response, exportField);
-            return null;
-        }
-        //===============================================================================
-        //  执行导出
-        //===============================================================================
-        if (ExportParam.REQUEST_TYPE_EXPORT.equals(exportParam.getRequestType())) {
-            
-            if (pageRequest != null) {
-                pageRequest.setSize(excelExport.pageSize());
-            }
 
-            ExcelWriter writer = ExcelUtil.getWriter(true);
-            //===============================================================================
-            //  默认情况下，excel表格全部日期格式为 yyyy-MM-dd hh:mm:ss
-            //===============================================================================
-            StyleSet style = writer.getStyleSet();
-            Workbook workbook = writer.getWorkbook();
-            CellStyle cellStyleForDate = style.getCellStyleForDate();
-            DataFormat format = workbook.createDataFormat();
-            cellStyleForDate.setDataFormat(format.getFormat("yyyy-MM-dd hh:mm:ss"));
+        Class<?> exportClass = excelExport.value();
+        List<ExportField> exportFields = getExportField(exportClass);
+        ExcelSheet excelSheet = exportClass.getAnnotation(ExcelSheet.class);
 
-            // 获取sheet页数据
-            ExcelSheet excelSheet = excelExport.value().getAnnotation(ExcelSheet.class);
-            // 获取需要导出的字段信息 & 默认导出全部字段
-            List<String> fieldNames = this.getExportField(excelExport.value()).stream().map(ExportField::getFieldName).collect(Collectors.toList());
-            List<ExportField> exportFields = this.getExportField(excelExport.value());
-            Map<String, ExportField> map = exportFields.stream().collect(Collectors.toMap(ExportField::getFieldName, e -> e));
-            List<ExportField> requestExportField = new ArrayList<>();
-            for (String fieldName : fieldNames) {
-                requestExportField.add(map.get(fieldName));
-            }
-            // 排序
-            requestExportField.sort(Comparator.comparing(ExportField::getOrder));
-            // 仅导出定义了别名的字段
-            writer.setOnlyAlias(true);
-            // 给字段标题
-            for (ExportField field : requestExportField) {
-                //自定义标题别名
-                writer.addHeaderAlias(field.getFieldName(), field.getTitle());
-            }
+        try (ExcelWriter writer = ExcelUtil.getWriter(true)) {
+            configureWriter(writer, exportFields);
+            configureDateFormat(writer);
 
-            Object result = joinPoint.proceed(args);
+            Object result = joinPoint.proceed(joinPoint.getArgs());
+            @SuppressWarnings("unchecked")
+            List<Object> dataList = (List<Object>) result;
 
-            // 查询字典 & 赋值
-            // TODO 改造成通用场景
-            List<Object> list;
-//            if (result instanceof Result) {
-//                result = ((Result)result).getResult();
-//            }
-//            if (result instanceof Page<?>) {
-//                Page<?> page = (Page<?>) result;
-//                list = (List<Object>) page.getRecords();
-//            } else {
-                list = (List<Object>) result;
-//            }
+            applyDictConversion(dataList, exportFields);
+            writer.write(dataList, true);
 
-            List<ExportField> dictFields = exportFields.stream().filter(e -> StringUtils.isNotBlank(e.getVsCode())).collect(Collectors.toList());
-            // 查询字典 & 赋值
-            if (!dictFields.isEmpty()) {
-                Map<String, Map<String, String>> columValueSetMap = new HashMap<>();
-                for (ExportField dictField : dictFields) {
-                    columValueSetMap.put(dictField.getFieldName(), dictService.queryDictMap(dictField.getVsCode()));
-                }
-    
-                for (Object o : list) {
-                    for (ExportField dictField : dictFields) {
-                        Map<String, String> dictMap = columValueSetMap.get(dictField.getFieldName());
-                        Object fieldValue = ReflectUtil.getFieldValue(o, dictField.getFieldName());
-                        if (fieldValue != null) {
-                            ReflectUtil.setFieldValue(o, dictField.getFieldName(), dictMap.get(fieldValue.toString()));
-                        }
-                    }
-                }
-            }
+            applyDateFormats(writer, exportFields);
+            applyCellMerging(writer, dataList, exportFields);
 
-            writer.write(list, true);
-            
-            // 设置日期格式
-            for (int i = 0; i < requestExportField.size(); i++) {
-                ExportField exportField = requestExportField.get(i);
-                if (StringUtils.isNotBlank(exportField.getDateformat())) {
-                    CellStyle cellStyle = StyleUtil.createDefaultCellStyle(workbook);
-                    CellStyle dateStyle = StyleUtil.cloneCellStyle(workbook, cellStyle);
-                    DataFormat cellDateformat = workbook.createDataFormat();
-                    dateStyle.setDataFormat(cellDateformat.getFormat(exportField.getDateformat()));
-                    writer.setColumnStyleIfHasData(i, 1, dateStyle);
-                }
-            }
-
-            List<ExportField> mergeFields = exportFields.stream().filter(ExportField::isMergeFlag).collect(Collectors.toList());
-            List<String> orderFieldNameList = requestExportField.stream().map(ExportField::getFieldName).collect(Collectors.toList());
-            for (ExportField mergeField : mergeFields) {
-                int columnIndex = orderFieldNameList.indexOf(mergeField.getFieldName());
-                int rowIndex = 1;
-                for (int i = 1; i < list.size(); i++) {
-                    Object obj = list.get(i);
-                    Object perObj = list.get(i - 1);
-                    Object value = ReflectUtil.getFieldValue(obj, mergeField.getFieldName());
-                    Object preValue = ReflectUtil.getFieldValue(perObj, mergeField.getFieldName());
-                    if (!Objects.equals(value, preValue)) {
-                        if (rowIndex != i) {
-                            // 不相等时，合并前面相同的值
-                            writer.merge(rowIndex, i , columnIndex, columnIndex, preValue, false);
-                        }
-                        rowIndex = i + 1;
-                    }
-                }
-                Object value = ReflectUtil.getFieldValue(list.get(list.size() - 1), mergeField.getFieldName());
-                if (rowIndex != list.size()) {
-                    writer.merge(rowIndex, list.size(), columnIndex, columnIndex, value, false);
-                }
-            }
-            
             writer.autoSizeColumnAll();
-
-            // excel导出
-            response.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=utf-8");
-            // 文件名
-            response.setHeader("Content-Disposition", String.format("attachment;filename=%s.xlsx", URLEncoder.encode(excelSheet.title(), "UTF-8")));
-
-            ServletOutputStream out = response.getOutputStream();
-            writer.flush(out, true);
-            writer.close();
-            IoUtil.close(out);
-            return null;
-        } else {
-            // 正常查询返回响应
-            return joinPoint.proceed(args);
+            writeExcelResponse(context.response, writer, excelSheet.title());
         }
     }
 
+    /**
+     * 配置Writer别名
+     */
+    private void configureWriter(ExcelWriter writer, List<ExportField> exportFields) {
+        writer.setOnlyAlias(true);
+        for (ExportField field : exportFields) {
+            writer.addHeaderAlias(field.getFieldName(), field.getTitle());
+        }
+    }
 
-    public void write(HttpServletResponse response, Object data) {
+    /**
+     * 配置默认日期格式
+     */
+    private void configureDateFormat(ExcelWriter writer) {
+        StyleSet style = writer.getStyleSet();
+        Workbook workbook = writer.getWorkbook();
+        CellStyle cellStyleForDate = style.getCellStyleForDate();
+        DataFormat format = workbook.createDataFormat();
+        cellStyleForDate.setDataFormat(format.getFormat(DATE_FORMAT_DEFAULT));
+    }
+
+    /**
+     * 应用字典值转换
+     */
+    private void applyDictConversion(List<Object> dataList, List<ExportField> exportFields) {
+        List<ExportField> dictFields = exportFields.stream()
+                .filter(e -> StringUtils.isNotBlank(e.getVsCode()))
+                .collect(Collectors.toList());
+
+        if (dictFields.isEmpty()) {
+            return;
+        }
+
+        // 批量查询字典
+        Map<String, Map<String, String>> dictMapByField = dictFields.stream()
+                .collect(Collectors.toMap(
+                        ExportField::getFieldName,
+                        f -> dictService.queryDictMap(f.getVsCode()),
+                        (existing, replacement) -> existing
+                ));
+
+        // 转换数据
+        for (Object obj : dataList) {
+            for (ExportField dictField : dictFields) {
+                Map<String, String> dictMap = dictMapByField.get(dictField.getFieldName());
+                Object fieldValue = ReflectUtil.getFieldValue(obj, dictField.getFieldName());
+                if (fieldValue != null && dictMap != null) {
+                    String convertedValue = dictMap.get(fieldValue.toString());
+                    if (convertedValue != null) {
+                        ReflectUtil.setFieldValue(obj, dictField.getFieldName(), convertedValue);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 应用自定义日期格式
+     */
+    private void applyDateFormats(ExcelWriter writer, List<ExportField> exportFields) {
+        Workbook workbook = writer.getWorkbook();
+        for (int i = 0; i < exportFields.size(); i++) {
+            ExportField field = exportFields.get(i);
+            if (StringUtils.isNotBlank(field.getDateformat())) {
+                CellStyle dateStyle = StyleUtil.cloneCellStyle(workbook,
+                        StyleUtil.createDefaultCellStyle(workbook));
+                dateStyle.setDataFormat(workbook.createDataFormat().getFormat(field.getDateformat()));
+                writer.setColumnStyleIfHasData(i, 1, dateStyle);
+            }
+        }
+    }
+
+    /**
+     * 应用单元格合并
+     */
+    private void applyCellMerging(ExcelWriter writer, List<Object> dataList, List<ExportField> exportFields) {
+        if (dataList.isEmpty()) {
+            return;
+        }
+
+        List<ExportField> mergeFields = exportFields.stream()
+                .filter(ExportField::isMergeFlag)
+                .collect(Collectors.toList());
+
+        Map<String, Integer> columnIndexMap = new HashMap<>();
+        for (int i = 0; i < exportFields.size(); i++) {
+            columnIndexMap.put(exportFields.get(i).getFieldName(), i);
+        }
+
+        for (ExportField mergeField : mergeFields) {
+            Integer columnIndex = columnIndexMap.get(mergeField.getFieldName());
+            if (columnIndex == null) {
+                continue;
+            }
+            mergeColumn(writer, dataList, mergeField, columnIndex);
+        }
+    }
+
+    /**
+     * 合并指定列的相邻相同值单元格
+     */
+    private void mergeColumn(ExcelWriter writer, List<Object> dataList,
+                              ExportField mergeField, int columnIndex) {
+        int rowIndex = 1;
+        int size = dataList.size();
+
+        for (int i = 1; i < size; i++) {
+            Object currentValue = ReflectUtil.getFieldValue(dataList.get(i), mergeField.getFieldName());
+            Object previousValue = ReflectUtil.getFieldValue(dataList.get(i - 1), mergeField.getFieldName());
+
+            if (!Objects.equals(currentValue, previousValue)) {
+                if (rowIndex < i) {
+                    writer.merge(rowIndex, i, columnIndex, columnIndex, previousValue, false);
+                }
+                rowIndex = i + 1;
+            }
+        }
+
+        // 处理最后一段
+        if (rowIndex < size) {
+            Object lastValue = ReflectUtil.getFieldValue(dataList.get(size - 1), mergeField.getFieldName());
+            writer.merge(rowIndex, size, columnIndex, columnIndex, lastValue, false);
+        }
+    }
+
+    /**
+     * 写入Excel响应
+     */
+    private void writeExcelResponse(HttpServletResponse response, ExcelWriter writer,
+                                     String sheetTitle) throws IOException {
+        response.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=utf-8");
+        response.setHeader("Content-Disposition",
+                String.format("attachment;filename=%s.xlsx", URLEncoder.encode(sheetTitle, StandardCharsets.UTF_8.name())));
+
+        try (ServletOutputStream out = response.getOutputStream()) {
+            writer.flush(out, true);
+        }
+    }
+
+    /**
+     * 写入JSON响应
+     */
+    private void writeJson(HttpServletResponse response, Object data) {
         response.setStatus(HttpStatus.OK.value());
         response.setContentType("application/json");
         response.setCharacterEncoding(StandardCharsets.UTF_8.displayName());
 
         try {
             response.getWriter().write(JSONUtil.toJsonStr(data));
-        } catch (IOException exception) {
-            log.error(exception.getMessage(), exception);
+        } catch (IOException e) {
+            log.error("写入JSON响应失败", e);
         }
     }
 
+    /**
+     * 获取导出字段信息
+     */
     private List<ExportField> getExportField(Class<?> clazz) {
-        Field[] fields = ReflectUtil.getFields(clazz);
-        List<ExportField> exportFields = new ArrayList<>();
-        for (Field field : fields) {
-            ExcelColumn annotation = field.getAnnotation(ExcelColumn.class);
-            if (annotation != null) {
-                ExportField exportField = new ExportField();
-                exportField.setFieldName(field.getName());
-                exportField.setTitle(annotation.title());
-                exportField.setOrder(annotation.order());
-                exportField.setDateformat(annotation.dateformat());
-                exportField.setVsCode(annotation.vsCode());
-                exportField.setMergeFlag(annotation.mergeFlag());
-                exportFields.add(exportField);
-            }
-        }
-        exportFields.sort(Comparator.comparing(ExportField::getOrder));
-        return exportFields;
+        return Arrays.stream(ReflectUtil.getFields(clazz))
+                .filter(field -> field.isAnnotationPresent(ExcelColumn.class))
+                .map(this::createExportField)
+                .sorted(Comparator.comparing(ExportField::getOrder))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * 创建ExportField对象
+     */
+    private ExportField createExportField(Field field) {
+        ExcelColumn annotation = field.getAnnotation(ExcelColumn.class);
+        ExportField exportField = new ExportField();
+        exportField.setFieldName(field.getName());
+        exportField.setTitle(annotation.title());
+        exportField.setOrder(annotation.order());
+        exportField.setDateformat(annotation.dateformat());
+        exportField.setVsCode(annotation.vsCode());
+        exportField.setMergeFlag(annotation.mergeFlag());
+        return exportField;
+    }
+
+    /**
+     * 导出上下文
+     */
+    private static class ExportContext {
+        HttpServletResponse response;
+        ExportParam exportParam;
+        Page<?> pageRequest;
     }
 }
