@@ -10,7 +10,7 @@ import java.util.Map;
  * description
  * </p>
  *
- * @author mingke.yan@smooretech.com 2026-03-26
+ * @author mingke.yan@qq.com 2026-03-26
  */
 public interface IDictService {
     
